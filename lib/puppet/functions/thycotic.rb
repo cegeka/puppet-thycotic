@@ -61,16 +61,18 @@ SSL_VERIFY_MODE='OpenSSL::SSL::VERIFY_NONE' # secretserver has a bad cert
 SANITIZE_CONTENT=true
 SERVICEURL=''
 
-# Hard-coded list of Secret Server field slugs that are intentionally omitted from persisted YAML cache entries.
-# These slugs are treated as known-bad for cache persistence and require code review to change.
-# This is intended to blacklist known binary content by slug as they will break secret caching and consumption.
+# Hard-coded list of Secret Server file-backed field slugs that are skipped entirely: not fetched, not
+# sanitized, and not included in the live result or the YAML cache. These slugs are known-unused, binary
+# content that is not Puppet managed and that will break YAML-based secret caching and consumption.
 # Any and all blacklisted slugs should have no actual usage through Puppet, as:
-# - using a blacklisted slug, or rather the corresponding field name, in Puppet effectively breaks Puppet runs.
-# - backlisted slugs apply to all secrets, they do not target specific secrets.
+# - using a blacklisted slug, or rather the corresponding field name, in Puppet effectively breaks Puppet runs
+#   (the field will never be present in the returned secret hash).
+# - blacklisted slugs apply to all secrets, they do not target specific secrets.
 #
 # Rationale behind blacklisted slugs (update when slugs are added or removed):
 # - pfx: PFX certificates are provided by Wintel from public issuers, these are only used to extract PEM certificates and key.
-#        PFX certificates are not Puppet managed, but they are in a binary format that fails to cache the whole secret.
+#        PFX certificates are not Puppet managed, are not consumed by any Puppet code, and are binary content that
+#        fails to cache the whole secret via YAML. They are skipped entirely rather than fetched and discarded.
 BLACKLISTED_SECRET_SLUGS=['pfx']
 
 # The 'thycotic' class is used to retrieve passwords/keys from the Thycotic SecretServer Online by using their API.
@@ -394,7 +396,7 @@ class Thycotic
     #   - +slug+ -> Secret Server field slug
     #
     # * *Returns*:
-    #   - Boolean, true when the slug is blacklisted from YAML cache persistence.
+    #   - Boolean, true when the slug is blacklisted and should be skipped entirely (not fetched, not cached).
     return false if slug.nil?
 
     @params[:blacklisted_secret_slugs].include?(slug.to_s.strip.downcase)
@@ -403,8 +405,10 @@ class Thycotic
   def log_yaml_cache_safety_if_risky(content, secretid, field_name, slug, filename = nil)
     # Emit a metadata-only log message when file-backed secret content looks unsafe to persist in the YAML cache.
     #
-    # Blacklisted slugs get a stronger message because they are deliberately left out of persisted cache entries. Any later Puppet request for such a field will not find it in cache and will error with the current implementation.
-    # Non-blacklisted risky slugs still log as an early warning so new cache problems can be detected before they need to be blacklisted.
+    # This is only called for fields that have already passed the blacklist check (blacklisted file-backed
+    # fields are skipped entirely earlier in the loop and never reach this helper), so this logs an early
+    # warning for not-yet-blacklisted slugs that still look risky to persist, so new cache problems can be
+    # identified before they need to be added to the blacklist.
     #
     # The log message is deliberately limited to identifiers and detection reasons. It must never include secret contents.
     # This keeps the helper safe to use in production while still making it possible to identify which secrets/fields are likely to cause YAML cache issues.
@@ -424,34 +428,34 @@ class Thycotic
 
     filename_fragment = filename.nil? || filename == '' ? '' : ", filename=#{filename}"
 
-    if blacklisted_secret_slug?(slug)
-      log("[CACHE BLACKLIST WARNING]: Secret ID #{secretid}/#{field_name} (slug=#{slug}#{filename_fragment}) is blacklisted from YAML cache persistence. It will not be cached, and later Puppet requests for this field will not find it in cache and will error.")
-    else
-      log("[CACHE SAFETY WARNING]: Secret ID #{secretid}/#{field_name} (slug=#{slug}#{filename_fragment}) may be unsafe to cache to YAML: encoding=#{inspection[:encoding]}, reasons=#{inspection[:reasons].join(', ')}")
-    end
+    log("[CACHE SAFETY WARNING]: Secret ID #{secretid}/#{field_name} (slug=#{slug}#{filename_fragment}) may be unsafe to cache to YAML: encoding=#{inspection[:encoding]}, reasons=#{inspection[:reasons].join(', ')}")
   end
 
   def blacklisted_secret_slug_file_field?(secret_item)
-    # Determine whether a secret item should be excluded from persisted cache entries based on its slug.
+    # Determine whether a secret item is a file-backed field that is not consumed by Puppet at all
+    # (e.g.: PFX certificates, which are binary content that is not Puppet managed and breaks YAML caching).
     # We scope this to file-backed fields only so the hard-coded blacklist does not unexpectedly affect ordinary text fields.
     #
-    # The field is still retrieved from the API and may still be returned to the live caller; this helper only decides whether it belongs in the cached representation written to disk.
-    # Because blacklisted fields are omitted from cache, later Puppet requests for them will not find them in cache and will error with the current implementation.
+    # Blacklisted fields are skipped entirely: they are not downloaded, not sanitized, and not included in
+    # either the live result or the cached representation. This keeps the live and cached results identical
+    # in shape, so a later Puppet request served from cache never differs from a live API-backed request.
     #
     # * *Args*:
     #   - +secret_item+ -> Hash for a single secret item returned by the API
     #
     # * *Returns*:
-    #   - Boolean, true when the item is a file-backed field whose slug is blacklisted from YAML cache persistence.
+    #   - Boolean, true when the item is a file-backed field whose slug is blacklisted and should be skipped entirely.
     return false unless secret_item['isFile'] == true
     blacklisted_secret_slug?(secret_item['slug'])
   end
 
   def log_blacklisted_secret_slug(secretid, secret_item)
-    # Emit a metadata-only log message when a blacklisted file-backed field is intentionally left out of the persisted cache.
+    # Emit a metadata-only log message when a blacklisted file-backed field is intentionally skipped.
     # This makes the behavior observable in production without leaking any secret content.
     #
-    # Blacklisted fields remain available during the live API-backed request, but once the filtered cache entry is written, later Puppet requests for the same field will not find it in cache and will error with the current implementation.
+    # Blacklisted fields are not fetched, not sanitized, and are absent from both the live result and the
+    # cache. This is intentional: these fields are known-unused, binary file content (e.g.: PFX certificates)
+    # that are not consumed by Puppet and are known to be incompatible with the YAML-based cache.
     #
     # * *Args*:
     #   - +secretid+ -> Secret ID for log correlation
@@ -460,7 +464,7 @@ class Thycotic
     # * *Returns*:
     #   - Nil. Logs only the field identifiers and reason for exclusion.
     filename_fragment = secret_item['filename'].nil? || secret_item['filename'] == '' ? '' : ", filename=#{secret_item['filename']}"
-    log("Skipping blacklisted secret slug for Secret ID #{secretid}/#{secret_item['fieldName']} (slug=#{secret_item['slug']}#{filename_fragment}) from YAML cache. Later Puppet requests for this field will not find it in cache and will error.")
+    log("Skipping blacklisted secret slug for Secret ID #{secretid}/#{secret_item['fieldName']} (slug=#{secret_item['slug']}#{filename_fragment}). Field is not fetched, not sanitized, and is not present in the live result or cache.")
   end
 
   def getSecretFromCache(cache, secretid)
@@ -638,8 +642,8 @@ class Thycotic
       # Define the new Hash
       secret_hash = Hash.new
       # Build a second Hash specifically for cache persistence.
-      # This allows the current request to see the full API response while omitting hard-coded blacklisted file-backed fields, such as unused PFX attachments, from the YAML cache.
-      # The trade-off is that once the filtered cache entry is written, later Puppet requests for a blacklisted field will not find it in cache and will error with the current implementation.
+      # Hard-coded blacklisted file-backed fields (e.g.: unused PFX attachments) are skipped entirely before
+      # either hash is populated, so secret_hash and cacheable_secret_hash are always identical in shape.
       cacheable_secret_hash = Hash.new
       log("getAndCacheSecretFromAPI() secret_hash:  #{secret_hash}")
 
@@ -664,6 +668,15 @@ class Thycotic
       secrets.each do |s|
         # Make sure the secret supplied has a field name... if not, then its likely bogus data.
         if not s['fieldName'].nil?
+
+          # Blacklisted file-backed fields (e.g.: pfx) are not consumed by Puppet at all, so we skip them
+          # entirely here: no fetch, no sanitize, and no inclusion in either the live or cacheable hash.
+          # This keeps the live result and the cached result identical in shape, avoiding a situation where a
+          # field is present on a live/API-backed request but missing after being served from cache.
+          if blacklisted_secret_slug_file_field?(s)
+            log_blacklisted_secret_slug(secretid, s)
+            next
+          end
 
           # In the event that we're looking at a File resource, we need to download the file.
           if s['isFile'] == true
@@ -694,14 +707,7 @@ class Thycotic
           if not content.nil?
             log("Got secret content for Secret ID #{secretid}/#{s['fieldName']}")
             secret_hash[s['fieldName']] = content
-
-            # Persist a filtered version of the secret to cache so known-problem file-backed slugs do not make the entire secret effectively uncacheable.
-            # This is intentionally narrower than filtering the in-memory result because the live request may still need the full API response.
-            if blacklisted_secret_slug_file_field?(s)
-              log_blacklisted_secret_slug(secretid, s)
-            else
-              cacheable_secret_hash[s['fieldName']] = content
-            end
+            cacheable_secret_hash[s['fieldName']] = content
           end
         end
       end
